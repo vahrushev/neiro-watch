@@ -14,6 +14,7 @@
 //   MAX_DATE          — (необязательно) YYYY-MM-DD: жёсткая граница вместо MAX_DAYS
 
 import fs from 'node:fs';
+import https from 'node:https';
 import os from 'node:os';
 import { execFile } from 'node:child_process';
 
@@ -69,19 +70,85 @@ function fmtRiga(d) {
   }).format(d);
 }
 
-async function post(path, body) {
-  const res = await fetch(BASE + path, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Accept': 'application/json',
-      'X-Requested-With': 'XMLHttpRequest',
-      'User-Agent': 'Mozilla/5.0 (neiro-watch; personal use)',
-    },
-    body: JSON.stringify(body),
+const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
+const PAGE = `${BASE}/lv/Booking/AvailableTimeSlots?ServiceCode=${SERVICE}&Hierarchy=service`;
+const DEBUG = process.env.DEBUG !== '0';
+let session = null;
+
+// Низкоуровневый HTTPS-запрос: точный контроль заголовков, куки собираем сами
+function request(url, { method = 'GET', headers = {}, body = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = https.request(url, { method, headers }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => resolve({
+        status: res.statusCode,
+        headers: res.headers,
+        cookies: [].concat(res.headers['set-cookie'] || []),
+        body: Buffer.concat(chunks).toString('utf8'),
+      }));
+    });
+    req.on('error', reject);
+    req.setTimeout(30000, () => req.destroy(new Error('timeout')));
+    if (body) req.write(body);
+    req.end();
   });
-  if (!res.ok) throw new Error(`${path}: HTTP ${res.status}`);
-  return res.json();
+}
+
+// Сайт на Laravel: POST требует сессионную куку + XSRF-токен (иначе HTTP 419).
+async function openSession() {
+  const jar = new Map();
+  let url = PAGE, res;
+  for (let i = 0; i < 5; i++) {
+    res = await request(url, { headers: {
+      'User-Agent': UA, 'Accept': 'text/html,application/xhtml+xml', 'Accept-Language': 'lv,en;q=0.8',
+      ...(jar.size ? { 'Cookie': [...jar].map(([k, v]) => `${k}=${v}`).join('; ') } : {}),
+    } });
+    for (const c of res.cookies) {
+      const [kv] = c.split(';'); const eq = kv.indexOf('=');
+      if (eq > 0) jar.set(kv.slice(0, eq).trim(), kv.slice(eq + 1).trim());
+    }
+    if (res.status >= 300 && res.status < 400 && res.headers.location) url = new URL(res.headers.location, url).href;
+    else break;
+  }
+  const meta = res.body.match(/<meta[^>]+name=["']csrf-token["'][^>]+content=["']([^"']+)/i);
+  session = {
+    cookie: [...jar].map(([k, v]) => `${k}=${v}`).join('; '),
+    xsrf: jar.has('XSRF-TOKEN') ? decodeURIComponent(jar.get('XSRF-TOKEN')) : null,
+    csrf: meta ? meta[1] : null,
+  };
+  if (DEBUG) console.log(`[debug] GET страницы: HTTP ${res.status}, куки: ${[...jar.keys()].join(', ') || 'нет'}, xsrf: ${!!session.xsrf}, meta csrf: ${!!session.csrf}`);
+}
+
+async function post(path, body, retry = true) {
+  if (!session) await openSession();
+  const payload = JSON.stringify(body);
+  const headers = {
+    'Content-Type': 'application/json',
+    'Content-Length': Buffer.byteLength(payload),
+    'Accept': 'application/json, text/plain, */*',
+    'Accept-Language': 'lv,en;q=0.8',
+    'X-Requested-With': 'XMLHttpRequest',
+    'User-Agent': UA,
+    'Origin': BASE,
+    'Referer': PAGE,
+    'Sec-Fetch-Site': 'same-origin',
+    'Sec-Fetch-Mode': 'cors',
+    'Sec-Fetch-Dest': 'empty',
+  };
+  if (session.cookie) headers['Cookie'] = session.cookie;
+  if (session.xsrf) headers['X-XSRF-TOKEN'] = session.xsrf;
+  if (session.csrf) headers['X-CSRF-TOKEN'] = session.csrf;
+
+  const res = await request(BASE + path, { method: 'POST', headers, body: payload });
+  if (res.status === 419 && retry) {
+    if (DEBUG) console.log(`[debug] ${path}: 419, пробую новую сессию`);
+    session = null; return post(path, body, false);
+  }
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error(`${path}: HTTP ${res.status} ${res.body.replace(/\s+/g, ' ').slice(0, 200)}`);
+  }
+  return JSON.parse(res.body);
 }
 
 const bookingUrl = code =>
