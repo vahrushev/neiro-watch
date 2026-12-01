@@ -18,7 +18,12 @@ import https from 'node:https';
 import os from 'node:os';
 import { execFile } from 'node:child_process';
 
-const SERVICE = '16'; // Neirologa konsultācija
+// Коды услуг через запятую (переменная SERVICES перекрывает):
+//   45  — Doplerogrāfija (Duplex) galvas, kakla asinsvadiem
+//   382 — Doplerogrāfija (Duplex) galvas asinsvadiem
+//   383 — Doplerogrāfija (Duplex) kakla asinsvadiem
+//   16  — Neirologa konsultācija
+const SERVICES = (process.env.SERVICES || '45,382,383,16').split(',').map(s => s.trim()).filter(Boolean);
 const BASE = 'https://eveselibaspunkts.lv';
 const RIGA = { lat: 56.9496, lon: 24.1052 };
 const GOV = 'GovernmentPaidTime';
@@ -71,7 +76,7 @@ function fmtRiga(d) {
 }
 
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
-const PAGE = `${BASE}/lv/Booking/AvailableTimeSlots?ServiceCode=${SERVICE}&Hierarchy=service`;
+const PAGE = `${BASE}/lv/Booking/AvailableTimeSlots?ServiceCode=${SERVICES[0]}&Hierarchy=service`;
 const DEBUG = process.env.DEBUG !== '0';
 let session = null;
 
@@ -151,11 +156,12 @@ async function post(path, body, retry = true) {
   return JSON.parse(res.body);
 }
 
-const bookingUrl = code =>
-  `${BASE}/lv/Booking/AvailableTimeSlots?InstitutionCode=${encodeURIComponent(code)}&ServiceCode=${SERVICE}&Hierarchy=institution.service`;
+const bookingUrl = (code, service) =>
+  `${BASE}/lv/Booking/AvailableTimeSlots?InstitutionCode=${encodeURIComponent(code)}&ServiceCode=${service}&Hierarchy=institution.service`;
 
-async function findSlots() {
-  const { list = [] } = await post('/lv/Booking/ListInstitutions', { ServiceCode: SERVICE });
+async function findSlots(SERVICE) {
+  const { list = [], selectedService } = await post('/lv/Booking/ListInstitutions', { ServiceCode: SERVICE });
+  const serviceName = selectedService?.displayName || `услуга ${SERVICE}`;
 
   // Убираем агрегаты «visas filiāles», если их филиалы есть в списке отдельно
   const parents = new Set(list.map(i => i.parentSourceIdentifier).filter(Boolean));
@@ -185,14 +191,14 @@ async function findSlots() {
       console.error(`Врачи для ${inst.displayName} не получены: ${e.message}`);
     }
     if (!doctors.length) doctors = [{ doctor: '', clinic: inst.displayName, address: inst.address, date: fallbackDate }];
-    for (const d of doctors) slots.push({ ...d, url: bookingUrl(inst.institutionCode) });
+    for (const d of doctors) slots.push({ ...d, service: SERVICE, serviceName, url: bookingUrl(inst.institutionCode, SERVICE) });
   }
 
   // Дубли (один врач в нескольких записях) и фильтр по MAX_DATE
   const uniq = new Map();
   for (const s of slots) {
     if (MAX_DATE && s.date > MAX_DATE) continue;
-    const id = `${norm(s.doctor || s.clinic)}|${s.date.toISOString()}`;
+    const id = `${SERVICE}|${norm(s.doctor || s.clinic)}|${s.date.toISOString()}`;
     if (!uniq.has(id)) uniq.set(id, { ...s, id });
   }
   return [...uniq.values()].sort((a, b) => a.date - b.date);
@@ -224,30 +230,40 @@ function notifyMac(title, body) {
 }
 
 async function main() {
-  const slots = await findSlots();
+  const slots = [];
+  for (const svc of SERVICES) {
+    try { slots.push(...await findSlots(svc)); }
+    catch (e) { console.error(`Услуга ${svc}: ${e.message}`); process.exitCode = 1; }
+  }
   const st = loadState();
   const seen = new Set(st.seen);
   const fresh = slots.filter(s => !seen.has(s.id));
 
-  console.log(new Date().toISOString(), `госоплачиваемых в Риге и окрестностях до ${MAX_DATE ? MAX_DATE.toISOString().slice(0,10) : '∞'}: ${slots.length}, новых: ${fresh.length}`);
+  console.log(new Date().toISOString(), `услуги ${SERVICES.join(',')}: госоплачиваемых в Риге и окрестностях до ${MAX_DATE ? MAX_DATE.toISOString().slice(0,10) : '∞'}: ${slots.length}, новых: ${fresh.length}`);
 
-  if (!st.lastCheck && !fresh.length) {
-    await notifyTelegram(`🧠 Бот запущен и работает. Пока госоплачиваемого времени к неврологу до ${fmtRiga(MAX_DATE || new Date()).split(',').slice(0,2).join(',')} нет — напишу, как только появится.`);
+  if (st.v !== 2 && !fresh.length) {
+    await notifyTelegram(`🩺 Бот обновлён и работает. Слежу за: допплерография головы/шеи + невролог. Пока госоплачиваемого времени до ${fmtRiga(MAX_DATE || new Date()).split(',').slice(0,2).join(',')} нет — напишу, как только появится.`);
   }
 
   if (fresh.length) {
-    const lines = fresh.map(s =>
-      `• ${fmtRiga(s.date)}${s.doctor ? ' — ' + s.doctor : ''}\n  ${s.clinic}${s.address ? ', ' + s.address : ''}\n  ${s.url}`);
-    const head = st.lastCheck ? '🧠 Новое госоплачиваемое время к неврологу!' : '🧠 Бот запущен. Госоплачиваемое время в ближайшие недели:';
+    const groups = new Map();
+    for (const s of fresh) {
+      if (!groups.has(s.serviceName)) groups.set(s.serviceName, []);
+      groups.get(s.serviceName).push(
+        `• ${fmtRiga(s.date)}${s.doctor ? ' — ' + s.doctor : ''}\n  ${s.clinic}${s.address ? ', ' + s.address : ''}\n  ${s.url}`);
+    }
+    const lines = [...groups].map(([name, items]) => `▶ ${name}\n\n${items.join('\n\n')}`);
+    const head = st.v === 2 ? '🩺 Появилось новое госоплачиваемое время!' : '🩺 Бот запущен. Госоплачиваемое время в ближайшие недели:';
     const text = `${head}\n\n${lines.join('\n\n')}`;
     const sent = await notifyTelegram(text.slice(0, 4000));
-    notifyMac('Невролог: появилось время', `${fmtRiga(fresh[0].date)} — ${fresh[0].clinic}`);
+    notifyMac(`Появилось время: ${fresh[0].serviceName}`, `${fmtRiga(fresh[0].date)} — ${fresh[0].clinic}`);
     if (!sent) console.log(text);
   }
 
   // Храним только актуальные: если время пропало и снова появилось — придёт повторно
   st.seen = slots.map(s => s.id);
   st.lastCheck = new Date().toISOString();
+  st.v = 2;
   saveState(st);
 }
 
