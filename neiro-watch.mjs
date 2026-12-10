@@ -23,7 +23,8 @@ import { execFile } from 'node:child_process';
 //   382 — Doplerogrāfija (Duplex) galvas asinsvadiem
 //   383 — Doplerogrāfija (Duplex) kakla asinsvadiem
 //   16  — Neirologa konsultācija
-const SERVICES = (process.env.SERVICES || '45,382,383').split(',').map(s => s.trim()).filter(Boolean);
+//   03  — Oftalmologa (acu ārsta) konsultācija
+const SERVICES = (process.env.SERVICES || '45,382,383,03').split(',').map(s => s.trim()).filter(Boolean);
 const BASE = 'https://eveselibaspunkts.lv';
 const RIGA = { lat: 56.9496, lon: 24.1052 };
 const GOV = 'GovernmentPaidTime';
@@ -241,8 +242,8 @@ async function main() {
 
   console.log(new Date().toISOString(), `услуги ${SERVICES.join(',')}: госоплачиваемых в Риге и окрестностях до ${MAX_DATE ? MAX_DATE.toISOString().slice(0,10) : '∞'}: ${slots.length}, новых: ${fresh.length}`);
 
-  if (st.v !== 3 && !fresh.length) {
-    await notifyTelegram(`🩺 Бот обновлён и работает. Теперь слежу только за допплерографией сосудов головы и шеи. Пока госоплачиваемого времени до ${fmtRiga(MAX_DATE || new Date()).split(',').slice(0,2).join(',')} нет — напишу, как только появится.`);
+  if (st.v !== 4 && !fresh.length) {
+    await notifyTelegram(`🩺 Бот обновлён и работает. Теперь слежу за допплерографией сосудов головы и шеи и за офтальмологом. Пока госоплачиваемого времени до ${fmtRiga(MAX_DATE || new Date()).split(',').slice(0,2).join(',')} нет — напишу, как только появится.`);
   }
 
   if (fresh.length) {
@@ -253,7 +254,7 @@ async function main() {
         `• ${fmtRiga(s.date)}${s.doctor ? ' — ' + s.doctor : ''}\n  ${s.clinic}${s.address ? ', ' + s.address : ''}\n  ${s.url}`);
     }
     const lines = [...groups].map(([name, items]) => `▶ ${name}\n\n${items.join('\n\n')}`);
-    const head = st.v === 3 ? '🩺 Появилось новое госоплачиваемое время!' : '🩺 Бот запущен. Госоплачиваемое время в ближайшие недели:';
+    const head = st.v === 4 ? '🩺 Появилось новое госоплачиваемое время!' : '🩺 Бот запущен. Госоплачиваемое время в ближайшие недели:';
     const text = `${head}\n\n${lines.join('\n\n')}`;
     const sent = await notifyTelegram(text.slice(0, 4000));
     notifyMac(`Появилось время: ${fresh[0].serviceName}`, `${fmtRiga(fresh[0].date)} — ${fresh[0].clinic}`);
@@ -263,7 +264,7 @@ async function main() {
   // Храним только актуальные: если время пропало и снова появилось — придёт повторно
   st.seen = slots.map(s => s.id);
   st.lastCheck = new Date().toISOString();
-  st.v = 3;
+  st.v = 4;
   saveState(st);
 }
 
